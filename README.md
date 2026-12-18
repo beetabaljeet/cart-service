@@ -2,7 +2,7 @@
 
 A basic shopping cart in Java 21 and Spring Boot 3.5. Products are added by name and quantity,
 prices come from the Equal Experts price API, and the cart's state (items, subtotal, tax and total)
-is always available.
+is always available. The cart's items are kept in an in-memory H2 database through Spring Data JPA.
 
 ## Requirements
 
@@ -16,7 +16,8 @@ mvn clean test
 ```
 
 The tests don't call the real price API: the client is tested against a mocked HTTP server and the
-rest of the code against a mocked client.
+rest of the code against a mocked client. The repository and service tests run against the real
+in-memory H2 database, so no database server or Docker is needed.
 
 ## Run
 
@@ -54,16 +55,17 @@ Products: `cheerios`, `cornflakes`, `frosties`, `shreddies`, `weetabix`.
 ```
 controller/  CartController, AddItemRequest, ErrorHandler   HTTP in and out, validation, error codes
 service/     CartService                                    adds items, looks up prices, returns the cart
-repository/  CartRepository                                 the cart's items, in memory
-model/       Cart, CartItem                                 the totals calculation (plain Java)
+repository/  CartRepository                                 Spring Data JPA repository on in-memory H2
+model/       Cart, CartItem                                 CartItem is the JPA entity; Cart does the totals
 client/      PriceApiClient, Product                        GET {base-url}/{product}.json
 ```
 
 - `Cart.of(items)` does all the arithmetic and has no Spring or I/O in it, so it is tested directly.
 - `CartService` looks a product's price up once, when it's first added. Adding a product that's
   already in the cart increases its quantity at the price already in the cart.
-- `CartRepository` is a `LinkedHashMap` keyed by product name, so items keep the order they were
-  first added. There is no database, as the assignment asks.
+- `CartRepository` is a Spring Data `JpaRepository` over the `cart_item` table in an in-memory H2
+  database (`jdbc:h2:mem:cart`). Hibernate creates the table at startup. The product name is unique,
+  and items are listed by their generated id, so they keep the order they were first added.
 - `PriceApiClient` uses Spring's `RestClient`. It only accepts plain lowercase names, so input such
   as `../x` never reaches the URL. A 404 becomes `ProductNotFoundException`.
 - There is one cart for the whole application, since the assignment doesn't mention users or
@@ -91,8 +93,17 @@ client/      PriceApiClient, Product                        GET {base-url}/{prod
   web layer, so it can be used and tested without HTTP, and the controller could be dropped.
 - **Price per line.** The price is taken when a product is first added and not refreshed on later
   adds, so a cart line never mixes two prices.
+- **In-memory database.** The assignment asks not to add persistent storage. H2 runs inside the
+  application's memory, so nothing is written to disk and the cart is gone when the application
+  stops, the same lifetime as a plain map. I used it because it gives a real repository layer through
+  Spring Data JPA, and the repository can be tested as it runs. A plain `Map` would be simpler; the
+  service and the totals code don't depend on which one is used.
 - **Concurrency.** `CartService.addItem` is synchronized so two adds of the same product can't lose
-  a quantity. A price lookup holds that lock; fine for one in-memory cart, not for many carts.
+  a quantity. It isn't `@Transactional`, so each repository call commits inside the lock and the next
+  add always reads the saved quantity. A price lookup holds that lock; fine for one in-memory cart,
+  not for many carts or several application instances (that would need optimistic locking with
+  `@Version` or an atomic update query).
+- **Prices are stored with two decimal places**, as the price API returns them.
 - **No retries or caching** of price API calls, to keep it simple. A failure returns 502.
 - **Product names** must be one of the lowercase names the price API knows; anything else is a 404.
 

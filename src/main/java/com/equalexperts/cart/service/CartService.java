@@ -22,20 +22,27 @@ public class CartService {
         this.priceApiClient = priceApiClient;
     }
 
-    /** Synchronized so that two concurrent adds of the same product can't lose a quantity. */
+    /**
+     * Synchronized so that two concurrent adds of the same product can't lose a quantity.
+     * There is deliberately no @Transactional here: each repository call commits on its own,
+     * inside the lock, so the next add always reads the saved quantity.
+     */
     public synchronized Cart addItem(String product, int quantity) {
         if (quantity < 1) {
             throw new IllegalArgumentException("Quantity must be at least 1");
         }
-        CartItem item = cartRepository.findByProduct(product)
-                .map(existing -> existing.withAddedQuantity(quantity))
-                .orElseGet(() -> newItem(product, quantity));
+        CartItem item = cartRepository.findByProduct(product).orElse(null);
+        if (item == null) {
+            item = newItem(product, quantity);
+        } else {
+            item.addQuantity(quantity);
+        }
         cartRepository.save(item);
         return getCart();
     }
 
     public Cart getCart() {
-        return Cart.of(cartRepository.findAll());
+        return Cart.of(cartRepository.findAllByOrderByIdAsc());
     }
 
     public void clear() {
