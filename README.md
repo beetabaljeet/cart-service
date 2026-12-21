@@ -1,118 +1,132 @@
-# Shopping cart
+# cart-service
 
-A basic shopping cart in Java 21 and Spring Boot 3.5. Products are added by name and quantity,
-prices come from the Equal Experts price API, and the cart's state (items, subtotal, tax and total)
-is always available. The cart's items are kept in an in-memory H2 database through Spring Data JPA.
+Spring Boot 3.5, Java 21. Holds the carts of guests and logged-in customers in Redis, prices them with catalog's
+current prices, and hands the customer's cart to order service at checkout.
 
-## Requirements
+> This branch is the cart service of the microservice design, next to
+> [order-service](https://github.com/beetabaljeet/order-service),
+> [catalog-service](https://github.com/beetabaljeet/catalog-service) and customer-service.
+> The `main` branch is still the Equal Experts take-home version (one in-memory cart, prices from the
+> Equal Experts price API) and is left as it is.
 
-- Java 21
-- Maven 3.9+
-
-## Build and test
-
-```
-mvn clean test
-```
-
-The tests don't call the real price API: the client is tested against a mocked HTTP server and the
-rest of the code against a mocked client. The repository and service tests run against the real
-in-memory H2 database, so no database server or Docker is needed.
-
-## Run
+## Where it sits in the design
 
 ```
-mvn spring-boot:run
+App ─▶ CDN + WAF ─▶ API gateway ─▶ cart-service (3 pods on EKS)
+        /cart routes are public;    │
+        a token, when sent, is      ├─ Redis (ElastiCache): cart:guest:{guestId}, cart:user:{userId},
+        checked with JWKS           │                       cart:product:{id} (copy of catalog's prices and stock)
+                                    ├─ catalog-service GET /products/{id}, only when the copy has no entry
+                                    └─ Kafka: item.updated ◀ catalog (keeps the copy fresh)
+                                              order.confirmed ◀ order (takes bought items out)
+order-service ── GET /cart with the customer's token at checkout ──▶ cart-service
 ```
 
-The service starts on port 8080 and reads prices from
-`https://equalexperts.github.io/backend-take-home-test-data/{product}.json`
-(set `price-api.base-url` to point somewhere else).
+- **Guests and customers.** Cart routes are public, so people can fill a cart before they log in. With a valid
+  access token the cart is the customer's (`cart:user:{sub}`, the same id customer and order services use).
+  Without one, the `guestId` cookie picks the guest cart (`cart:guest:{guestId}`). A guest's first change makes
+  the cookie: a random UUID made by the service, HttpOnly, Secure, SameSite=Lax, 7 days. A cookie value that isn't
+  a UUID is ignored. A token that is sent but invalid or expired gets 401, so the app refreshes it instead of
+  quietly showing the guest cart.
+- **Merge after login.** The app calls `POST /cart/merge` with the new token and the cookie. The guest cart moves
+  into the customer's cart, quantities of items in both are added, the guest cart is deleted and the cookie is
+  removed. A second call changes nothing.
+- **Redis only.** A cart stores item ids and quantities, never prices. Every change is one Lua script, so the 3 pods
+  can change one cart at the same moment without losing an update. Guest carts expire 7 days after their last
+  change, customer carts after 30.
+- **Prices and stock from catalog.** Every read prices the cart from `cart:product:{id}`, kept fresh by catalog's
+  `item.updated`, so the cart always shows catalog's current price and order service checks out at it. An item with
+  no copy yet is read once from catalog's public `GET /products/{id}`. Adding more than catalog last reported in
+  stock is refused (409), but that is a hint: catalog's reservation at checkout is the real check.
+- **After the order.** `order.confirmed` subtracts what was bought from the customer's cart, once per event.
+- **Kubernetes.** 3 pods, Actuator liveness and readiness probes; readiness includes Redis.
 
-```
-curl -X POST localhost:8080/cart/items -H 'Content-Type: application/json' -d '{"product":"cornflakes","quantity":1}'
-curl -X POST localhost:8080/cart/items -H 'Content-Type: application/json' -d '{"product":"cornflakes","quantity":1}'
-curl -X POST localhost:8080/cart/items -H 'Content-Type: application/json' -d '{"product":"weetabix","quantity":1}'
-curl localhost:8080/cart
-```
+Event payloads: [docs/event-contracts.md](docs/event-contracts.md).
+
+## API
+
+| Method | Path | Who | Result |
+|---|---|---|---|
+| GET | `/cart` | guest or customer | 200, the cart priced now (empty for a guest without a cookie) |
+| POST | `/cart/items` `{"product":"cornflakes","quantity":2}` | guest or customer | 201, adds to the line |
+| PUT | `/cart/items/{product}` `{"quantity":3}` | guest or customer | 200, sets the quantity; 0 removes the line |
+| DELETE | `/cart/items/{product}` | guest or customer | 200, removes the line |
+| DELETE | `/cart` | guest or customer | 204, empties the cart |
+| POST | `/cart/merge` | customer (token) | 200, guest cart moved into the customer's |
+| GET | `/actuator/health/liveness`, `/readiness` | anyone | Kubernetes probes |
 
 ```json
-{"items":[{"product":"cornflakes","title":"Corn Flakes","unitPrice":2.52,"quantity":2},
-          {"product":"weetabix","title":"Weetabix","unitPrice":9.98,"quantity":1}],
- "subtotal":15.02,"tax":1.88,"total":16.90}
+{"items":[{"product":"cornflakes","title":"Corn Flakes","unitPrice":2.52,"quantity":2,"availableQuantity":100,"stockStatus":"IN_STOCK"},
+          {"product":"weetabix","title":"Weetabix","unitPrice":9.98,"quantity":1,"availableQuantity":3,"stockStatus":"LOW_STOCK"}],
+ "unavailableItems":[],"subtotal":15.02,"tax":1.88,"total":16.90}
 ```
 
-| Method | Path | Body | Result |
-|---|---|---|---|
-| POST | `/cart/items` | `{"product": "cheerios", "quantity": 1}` | 201 with the cart; 404 for an unknown product; 400 for a missing product or a quantity below 1; 502 if the price API fails |
-| GET | `/cart` | | 200 with the cart's items, subtotal, tax and total |
-| DELETE | `/cart` | | 204, empties the cart |
+Items catalog no longer sells are listed under `unavailableItems` and left out of the totals, so checkout never
+orders them. Errors are problem details: 400 bad body or product id, 401 bad token (or no token on merge),
+404 product unknown or no longer sold, 409 more than catalog has, 422 over 99 of one item or 50 lines,
+503 Redis or catalog unavailable.
 
-Products: `cheerios`, `cornflakes`, `frosties`, `shreddies`, `weetabix`.
+## Totals
 
-## Design
+As in the original cart: money is `BigDecimal`, tax is 12.5% of the subtotal, amounts are rounded up
+(`RoundingMode.CEILING`) to 2 decimal places, and the total is the rounded subtotal plus the rounded tax.
+2 x cornflakes @ 2.52 + 1 x weetabix @ 9.98 gives 15.02, 1.88 and 16.90.
 
+## Run it locally
+
+```bash
+docker compose up -d                                   # Redis :6381, Kafka :9092
+mvn spring-boot:run -Dspring-boot.run.profiles=local   # port 8080
 ```
-controller/  CartController, AddItemRequest, ErrorHandler   HTTP in and out, validation, error codes
-service/     CartService                                    adds items, looks up prices, returns the cart
-repository/  CartRepository                                 Spring Data JPA repository on in-memory H2
-model/       Cart, CartItem                                 CartItem is the JPA entity; Cart does the totals
-client/      PriceApiClient, Product                        GET {base-url}/{product}.json
+
+If order-service's or catalog-service's containers already run Kafka on 9092, start only `docker compose up -d redis`.
+Run catalog-service locally too (port 8082): its local profile loads the five cereals and cart service reads them
+from it. Ports across the services: cart 8080, customer 8081, catalog 8082, order 8084.
+
+The `local` profile accepts HS256 test tokens signed with `app.security.local-hmac-secret`, the same secret the
+other services use locally, so one token works everywhere, and it makes the cookie non-Secure for plain http.
+`postman/collection-api.json` makes those tokens itself (`customerId` is the `sub`) and keeps the guest cookie
+between requests. Never use the `local` profile in EKS.
+
+## Tests
+
+```bash
+mvn test      # unit and web tests, no Docker needed
+mvn verify    # also CartFlowIT: real Redis and Kafka through Testcontainers (needs Docker)
 ```
 
-- `Cart.of(items)` does all the arithmetic and has no Spring or I/O in it, so it is tested directly.
-- `CartService` looks a product's price up once, when it's first added. Adding a product that's
-  already in the cart increases its quantity at the price already in the cart.
-- `CartRepository` is a Spring Data `JpaRepository` over the `cart_item` table in an in-memory H2
-  database (`jdbc:h2:mem:cart`). Hibernate creates the table at startup. The product name is unique,
-  and items are listed by their generated id, so they keep the order they were first added.
-- `PriceApiClient` uses Spring's `RestClient`. It only accepts plain lowercase names, so input such
-  as `../x` never reaches the URL. A 404 becomes `ProductNotFoundException`.
-- There is one cart for the whole application, since the assignment doesn't mention users or
-  sessions.
+CartFlowIT covers pricing from `item.updated` and following a price change, an older event being ignored, the
+guest cookie and expiry, merging after login, `order.confirmed` taking bought items out once even when delivered
+twice, 40 adds at once losing nothing, reading an item from catalog before its first `item.updated`, an item
+catalog stops selling, and a malformed event going to the DLT.
 
-## Calculation and rounding
+## Kubernetes
 
-- Money is `BigDecimal`, never `double`.
-- Subtotal = sum of unit price x quantity. Tax = 12.5% of the subtotal. Total = subtotal + tax.
-- The assignment says totals are "rounded up where required (to two decimal places)", so amounts
-  are rounded up (`RoundingMode.CEILING`) to 2 decimal places. With 2-decimal prices only the tax
-  ever needs rounding. The total is the rounded subtotal plus the rounded tax.
-- Example from the assignment: 2 x cornflakes @ 2.52 + 1 x weetabix @ 9.98 gives subtotal 15.02,
-  tax 1.8775 → 1.88, total 16.90 (tested in `CartTest`, `CartServiceTest` and end to end in
-  `CartServiceApplicationTest`).
-- Assumption: "rounded up" is read literally, so a tax of 0.31375 becomes 0.32. If round-half-up was
-  meant it would be 0.31; the assignment's example gives the same result either way. Changing it is
-  one line in `Cart.roundUp`.
+`k8s/` has the Deployment (3 replicas spread over zones, startup, liveness and readiness probes on Actuator,
+preStop delay and graceful shutdown), ClusterIP Service, HPA, PodDisruptionBudget, ConfigMap and an example Secret.
+Redis is ElastiCache outside the cluster. Build the image with
+`mvn clean package && docker build -t cart-service:1.0.0 .`.
 
-## Assumptions and tradeoffs
+## Configuration
 
-- **REST service.** The assignment asks not to submit a web API. I chose to expose the cart through
-  a small Spring REST service with controller, service and repository layers because that is how I'd
-  structure it in a real backend. The cart logic itself (`Cart`, `CartService`) doesn't depend on the
-  web layer, so it can be used and tested without HTTP, and the controller could be dropped.
-- **Price per line.** The price is taken when a product is first added and not refreshed on later
-  adds, so a cart line never mixes two prices.
-- **In-memory database.** The assignment asks not to add persistent storage. H2 runs inside the
-  application's memory, so nothing is written to disk and the cart is gone when the application
-  stops, the same lifetime as a plain map. I used it because it gives a real repository layer through
-  Spring Data JPA, and the repository can be tested as it runs. A plain `Map` would be simpler; the
-  service and the totals code don't depend on which one is used.
-- **Concurrency.** `CartService.addItem` is synchronized so two adds of the same product can't lose
-  a quantity. It isn't `@Transactional`, so each repository call commits inside the lock and the next
-  add always reads the saved quantity. A price lookup holds that lock; fine for one in-memory cart,
-  not for many carts or several application instances (that would need optimistic locking with
-  `@Version` or an atomic update query).
-- **Prices are stored with two decimal places**, as the price API returns them.
-- **No retries or caching** of price API calls, to keep it simple. A failure returns 502.
-- **Product names** must be one of the lowercase names the price API knows; anything else is a 404.
+| Env var | Default |
+|---|---|
+| `SERVER_PORT` | 8080 |
+| `REDIS_HOST`, `REDIS_PORT` | localhost, 6379 |
+| `KAFKA_BOOTSTRAP_SERVERS` | localhost:9092 |
+| `AUTH_JWKS_URI` | http://auth-service/.well-known/jwks.json |
+| `CATALOG_SERVICE_URL` | http://catalog-service |
+| `GUEST_CART_TTL`, `USER_CART_TTL` | 7d, 30d |
+| `MAX_QUANTITY_PER_ITEM`, `MAX_CART_ITEMS` | 99, 50 |
+| `GUEST_COOKIE_NAME`, `GUEST_COOKIE_SECURE`, `GUEST_COOKIE_SAME_SITE` | guestId, true, Lax |
+| `LOW_STOCK_THRESHOLD` | 5 |
+| `ITEM_UPDATED_TOPIC`, `ORDER_CONFIRMED_TOPIC` | item.updated, order.confirmed |
 
-## AI tool usage
+## Known limits
 
-- **Specific use cases:** _[to confirm]_ Claude (Anthropic) was used to generate the code and tests
-  from the assignment, to restructure it into controller, service and repository layers, and to draft
-  this README.
-- **Percentage of code generated by AI:** _[to fill in]_
-- **How AI-generated code was reviewed:** _[to confirm]_ I read every class and test, checked the
-  totals against the assignment's example by hand (15.02, 1.88, 16.90), checked the rounding rule
-  against the assignment's wording, ran `mvn clean test` and tried the endpoints locally with curl.
+- The merge and `order.confirmed` scripts touch two Redis keys, which works on ElastiCache with cluster mode off
+  (one primary and replicas). With cluster mode on, the keys would need a shared hash tag.
+- The price copy fills up as `item.updated` events arrive. Items that haven't changed since cart service started
+  on an empty Redis are read from catalog one at a time on first use; a bulk load at startup is a next step.
+- Cart service doesn't read `customer.updated`, so a customer blocked in customer service can still use a cart.
+- One currency is assumed.

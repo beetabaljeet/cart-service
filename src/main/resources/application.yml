@@ -1,0 +1,80 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: cart-service
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  data:
+    redis:
+      # In EKS this is the ElastiCache endpoint. Carts and the local copy of catalog's prices and stock live here.
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 500ms
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      # Only used to send failed events to <topic>.DLT. Cart service publishes no events of its own.
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        max.block.ms: ${KAFKA_MAX_BLOCK_MS:3000}
+    consumer:
+      group-id: ${KAFKA_CONSUMER_GROUP:cart-service}
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # Public keys of the auth service. Spring picks the key by the token's kid and caches the set.
+          # Also set SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUERURI to check the issuer.
+          jwk-set-uri: ${AUTH_JWKS_URI:http://auth-service/.well-known/jwks.json}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        # Carts live only in Redis, so a pod that can't reach Redis takes no traffic.
+        readiness:
+          include: readinessState,redis
+
+app:
+  cart:
+    guest-ttl: ${GUEST_CART_TTL:7d}
+    user-ttl: ${USER_CART_TTL:30d}
+    max-quantity-per-item: ${MAX_QUANTITY_PER_ITEM:99}
+    max-items: ${MAX_CART_ITEMS:50}
+    low-stock-threshold: ${LOW_STOCK_THRESHOLD:5}
+  guest-cookie:
+    name: ${GUEST_COOKIE_NAME:guestId}
+    secure: ${GUEST_COOKIE_SECURE:true}
+    same-site: ${GUEST_COOKIE_SAME_SITE:Lax}
+  catalog:
+    # Used only when the local copy has no entry for an item yet (public GET /products/{id}).
+    base-url: ${CATALOG_SERVICE_URL:http://catalog-service}
+    connect-timeout: ${CATALOG_CONNECT_TIMEOUT:500ms}
+    read-timeout: ${CATALOG_READ_TIMEOUT:1s}
+    fallback-ttl: ${CATALOG_FALLBACK_TTL:10m}
+  events:
+    processed-ttl: ${PROCESSED_EVENT_TTL:7d}
+  topics:
+    # Event contracts: docs/event-contracts.md
+    item-updated: ${ITEM_UPDATED_TOPIC:item.updated}
+    order-confirmed: ${ORDER_CONFIRMED_TOPIC:order.confirmed}
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},%X{correlationId:-}]"
+  level:
+    root: ${LOG_LEVEL:INFO}

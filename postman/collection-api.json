@@ -1,0 +1,490 @@
+{
+  "info": {
+    "name": "cart-service",
+    "description": "cart-service on port 8080 (local profile). Run top to bottom: the guest folder fills a guest cart (newman and Postman keep the guestId cookie), then the customer folder logs in, merges it and empties it. Prices come from catalog service, so run catalog-service locally too (port 8082) or let it send item.updated first. With useLocalToken=true the collection makes HS256 customer tokens itself (sub = customerId). Against a real environment set useLocalToken to false and put a token from the auth service in accessToken.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{accessToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Makes an HS256 test token for the 'local' profile. Against a real environment,",
+          "// set accessToken yourself and set useLocalToken to false.",
+          "if (pm.collectionVariables.get('useLocalToken') !== 'true') { return; }",
+          "function b64url(words) {",
+          "  return CryptoJS.enc.Base64.stringify(words).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+          "}",
+          "const now = Math.floor(Date.now() / 1000);",
+          "const header = { alg: 'HS256', typ: 'JWT' };",
+          "const payload = { sub: pm.collectionVariables.get('customerId'), scope: pm.collectionVariables.get('tokenScope') || '',",
+          "                  iat: now, exp: now + 3600 };",
+          "const unsigned = b64url(CryptoJS.enc.Utf8.parse(JSON.stringify(header))) + '.' +",
+          "                 b64url(CryptoJS.enc.Utf8.parse(JSON.stringify(payload)));",
+          "const sig = b64url(CryptoJS.HmacSHA256(unsigned, pm.collectionVariables.get('localJwtSecret')));",
+          "pm.collectionVariables.set('accessToken', unsigned + '.' + sig);"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "cartBaseUrl",
+      "value": "http://localhost:8080"
+    },
+    {
+      "key": "customerId",
+      "value": "cust-1"
+    },
+    {
+      "key": "tokenScope",
+      "value": ""
+    },
+    {
+      "key": "useLocalToken",
+      "value": "true"
+    },
+    {
+      "key": "localJwtSecret",
+      "value": "local-dev-secret-change-me-0123456789abcdef"
+    },
+    {
+      "key": "accessToken",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "guest (no token, guestId cookie)",
+      "item": [
+        {
+          "name": "Health (readiness)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{cartBaseUrl}}/actuator/health/readiness",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "// A new customer id for each run, so runs don't see each other's carts.",
+                  "pm.collectionVariables.set('customerId', 'cust-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Empty cart for a new guest",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('cart is empty', () => pm.expect(pm.response.json().items).to.eql([]));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Guest adds 2 x cornflakes",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{cartBaseUrl}}/cart/items",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"product\": \"cornflakes\", \"quantity\": 2}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.test('sets the guestId cookie', () => pm.expect(pm.response.headers.get('Set-Cookie')).to.match(/^guestId=[0-9a-f-]{36};.*HttpOnly/));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Guest adds 1 x weetabix",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{cartBaseUrl}}/cart/items",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"product\": \"weetabix\", \"quantity\": 1}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "const c = pm.response.json();",
+                  "pm.test('README totals', () => { pm.expect(c.subtotal).to.eql(15.02); pm.expect(c.tax).to.eql(1.88); pm.expect(c.total).to.eql(16.9); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Guest reads the cart",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "const c = pm.response.json();",
+                  "pm.test('items in the order added, with catalog prices', () => {",
+                  "  pm.expect(c.items.map(i => i.product)).to.eql(['cornflakes', 'weetabix']);",
+                  "  pm.expect(c.items[0].unitPrice).to.eql(2.52);",
+                  "  pm.expect(c.items[0].title).to.eql('Corn Flakes');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown product is 404",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{cartBaseUrl}}/cart/items",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"product\": \"no-such-cereal\", \"quantity\": 1}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "More than catalog has is 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{cartBaseUrl}}/cart/items",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"product\": \"weetabix\", \"quantity\": 50}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 409', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Guest sets cornflakes to 3",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{cartBaseUrl}}/cart/items/cornflakes",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"quantity\": 3}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('quantity is 3', () => pm.expect(pm.response.json().items[0].quantity).to.eql(3));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "customer (token)",
+      "item": [
+        {
+          "name": "Customer's cart starts empty",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('cart is empty', () => pm.expect(pm.response.json().items).to.eql([]));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Customer adds 1 x cornflakes",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{cartBaseUrl}}/cart/items",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"product\": \"cornflakes\", \"quantity\": 1}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.test('no guest cookie for customers', () => pm.expect(pm.response.headers.has('Set-Cookie')).to.be.false);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Merge the guest cart after login",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart/merge"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "const c = pm.response.json();",
+                  "pm.test('quantities added', () => {",
+                  "  pm.expect(c.items.map(i => i.product + ' x' + i.quantity)).to.eql(['cornflakes x4', 'weetabix x1']);",
+                  "});",
+                  "pm.test('guest cookie removed', () => pm.expect(pm.response.headers.get('Set-Cookie')).to.include('Max-Age=0'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Merge again changes nothing",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart/merge"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('still 4 cornflakes', () => pm.expect(pm.response.json().items[0].quantity).to.eql(4));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Guest cart is gone after the merge",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('empty', () => pm.expect(pm.response.json().items).to.eql([]));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Merge without a token is 401",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart/merge",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 401', () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Customer removes weetabix",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart/items/weetabix"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('only cornflakes left', () => pm.expect(pm.response.json().items.map(i => i.product)).to.eql(['cornflakes']));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Customer clears the cart",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

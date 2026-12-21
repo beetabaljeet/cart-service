@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cart-service-config
+data:
+  SERVER_PORT: "8080"
+  REDIS_HOST: cart-cache.example.internal                               # ElastiCache endpoint (cluster mode off)
+  KAFKA_BOOTSTRAP_SERVERS: kafka-0.kafka:9092,kafka-1.kafka:9092,kafka-2.kafka:9092
+  AUTH_JWKS_URI: http://auth-service/.well-known/jwks.json
+  CATALOG_SERVICE_URL: http://catalog-service
+  GUEST_CART_TTL: 7d
+  USER_CART_TTL: 30d

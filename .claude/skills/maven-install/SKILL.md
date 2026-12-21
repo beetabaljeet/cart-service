@@ -73,32 +73,25 @@ Run `mvn -version` again to confirm.
 From the project root (where `pom.xml` is):
 
 ```bash
-mvn clean test      # runs all unit tests; no Docker or network needed
-mvn clean package   # runs the tests, then builds target/cart-service-1.0.0.jar
+mvn clean test      # unit and web tests; no Docker or network needed
+mvn clean verify    # also CartFlowIT against real Redis and Kafka (Testcontainers, needs Docker)
+mvn clean package   # runs the unit tests, then builds target/cart-service-1.0.0.jar
 ```
-
-The tests use an in-memory H2 database and a mocked Price API, so they pass offline.
 
 ## 4. Run the app
 
 ```bash
-mvn spring-boot:run
-# or, after mvn clean package:
-java -jar target/cart-service-1.0.0.jar
+docker compose up -d                                   # Redis on 6381, Kafka on 9092
+mvn spring-boot:run -Dspring-boot.run.profiles=local
 ```
 
-It starts on http://localhost:8080. Try it with the Postman collection in `postman/cart-service.postman_collection.json`, or:
-
-```bash
-curl -X POST localhost:8080/cart/items -H 'Content-Type: application/json' -d '{"product":"cornflakes","quantity":1}'
-curl localhost:8080/cart
-```
-
-Adding items calls the live Price API at https://equalexperts.github.io, so running the app needs internet access.
+It starts on http://localhost:8080. Prices come from catalog-service, so run it locally too (port 8082).
+Then run `postman/collection-api.json` (or `newman run postman/collection-api.json`).
 
 ## Troubleshooting
 
 - `mvn: command not found`: Maven isn't on PATH; reopen the terminal or redo the install step.
 - `release version 21 not supported`: Maven is running on an older JDK; fix JAVA_HOME.
 - Dependency download errors behind a proxy: set the proxy in `~/.m2/settings.xml`.
-- Port 8080 in use: run with `mvn spring-boot:run -Dspring-boot.run.arguments=--server.port=8081`.
+- Port 8080 in use: run with `SERVER_PORT=8090 mvn spring-boot:run -Dspring-boot.run.profiles=local`
+  (8081 is customer-service, 8082 catalog-service, 8084 order-service).

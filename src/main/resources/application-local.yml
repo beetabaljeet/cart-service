@@ -1,0 +1,22 @@
+# Local run only: docker compose up -d, then
+#   mvn spring-boot:run -Dspring-boot.run.profiles=local
+# Accepts HS256 test tokens signed with the secret below instead of the auth service's keys (the same secret
+# order, customer and catalog services use locally), so one token works for all of them. Never use this profile in EKS.
+# Redis is on host port 6381, next to order-service's 6379 and catalog-service's 6380.
+spring:
+  data:
+    redis:
+      port: ${REDIS_PORT:6381}
+
+app:
+  guest-cookie:
+    # Plain http on localhost, so the cookie can't be Secure here.
+    secure: false
+  catalog:
+    base-url: ${CATALOG_SERVICE_URL:http://localhost:8082}
+  security:
+    local-hmac-secret: ${LOCAL_JWT_SECRET:local-dev-secret-change-me-0123456789abcdef}
+
+logging:
+  level:
+    com.ecommerce.cartservice: DEBUG
