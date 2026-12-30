@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "cart-service",
-    "description": "cart-service on port 8080 (local profile). Run top to bottom: the guest folder fills a guest cart (newman and Postman keep the guestId cookie), then the customer folder logs in, merges it and empties it. Prices come from catalog service, so run catalog-service locally too (port 8082) or let it send item.updated first. With useLocalToken=true the collection makes HS256 customer tokens itself (sub = customerId). Against a real environment set useLocalToken to false and put a token from the auth service in accessToken.",
+    "description": "cart-service on port 8080 with Keycloak tokens (realm shop on {{keycloakUrl}}, started from the api-gateway repo). Run top to bottom: the guest folder fills a guest cart with no token (newman and Postman keep the guestId cookie), then the customer folder signs in as customer1, merges the guest cart, and empties it. The collection's pre-request script gets customer1's token from Keycloak with the password grant (local testing only) and stores its sub in customerId. Against a real environment, set useKeycloak to false and put a token from the app's sign-in in accessToken. Prices come from catalog-service, so run it locally too (port 8082). Set cartBaseUrl to http://localhost:8090 to go through the api-gateway; the paths are the same.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -20,20 +20,41 @@
       "script": {
         "type": "text/javascript",
         "exec": [
-          "// Makes an HS256 test token for the 'local' profile. Against a real environment,",
-          "// set accessToken yourself and set useLocalToken to false.",
-          "if (pm.collectionVariables.get('useLocalToken') !== 'true') { return; }",
-          "function b64url(words) {",
-          "  return CryptoJS.enc.Base64.stringify(words).replace(/=+$/, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
-          "}",
+          "// Gets a Keycloak access token for keycloakUser (realm shop, client shop-poc, password grant) and keeps it in",
+          "// accessToken until shortly before it expires. The password grant is for local testing only: the shop-poc client",
+          "// in the api-gateway's keycloak/shop-realm.json allows it. Against a real environment set useKeycloak to false",
+          "// and put a token from the app's sign-in in accessToken.",
+          "if (pm.collectionVariables.get('useKeycloak') !== 'true') { return; }",
+          "const user = pm.collectionVariables.get('keycloakUser');",
           "const now = Math.floor(Date.now() / 1000);",
-          "const header = { alg: 'HS256', typ: 'JWT' };",
-          "const payload = { sub: pm.collectionVariables.get('customerId'), scope: pm.collectionVariables.get('tokenScope') || '',",
-          "                  iat: now, exp: now + 3600 };",
-          "const unsigned = b64url(CryptoJS.enc.Utf8.parse(JSON.stringify(header))) + '.' +",
-          "                 b64url(CryptoJS.enc.Utf8.parse(JSON.stringify(payload)));",
-          "const sig = b64url(CryptoJS.HmacSHA256(unsigned, pm.collectionVariables.get('localJwtSecret')));",
-          "pm.collectionVariables.set('accessToken', unsigned + '.' + sig);"
+          "if (pm.collectionVariables.get('accessToken') && pm.collectionVariables.get('tokenUser') === user &&",
+          "    Number(pm.collectionVariables.get('tokenExpiresAt') || 0) > now + 30) { return; }",
+          "pm.sendRequest({",
+          "  url: pm.collectionVariables.get('keycloakUrl') + '/realms/shop/protocol/openid-connect/token',",
+          "  method: 'POST',",
+          "  header: { 'Content-Type': 'application/x-www-form-urlencoded' },",
+          "  body: { mode: 'urlencoded', urlencoded: [",
+          "    { key: 'grant_type', value: 'password' },",
+          "    { key: 'client_id', value: 'shop-poc' },",
+          "    { key: 'username', value: user },",
+          "    { key: 'password', value: pm.collectionVariables.get('keycloakPassword') },",
+          "    { key: 'scope', value: 'openid' }",
+          "  ] }",
+          "}, (err, res) => {",
+          "  if (err || res.code !== 200) {",
+          "    console.error('Keycloak token request failed', err || res.code + ' ' + res.text());",
+          "    return;",
+          "  }",
+          "  const body = res.json();",
+          "  pm.collectionVariables.set('accessToken', body.access_token);",
+          "  pm.collectionVariables.set('tokenUser', user);",
+          "  pm.collectionVariables.set('tokenExpiresAt', String(now + body.expires_in));",
+          "  // The token's sub is the customer id the services use.",
+          "  if (pm.collectionVariables.has('customerId')) {",
+          "    const payload = JSON.parse(atob(body.access_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));",
+          "    pm.collectionVariables.set('customerId', payload.sub);",
+          "  }",
+          "});"
         ]
       }
     }
@@ -45,22 +66,34 @@
     },
     {
       "key": "customerId",
-      "value": "cust-1"
-    },
-    {
-      "key": "tokenScope",
       "value": ""
     },
     {
-      "key": "useLocalToken",
+      "key": "accessToken",
+      "value": ""
+    },
+    {
+      "key": "keycloakUrl",
+      "value": "http://localhost:8180"
+    },
+    {
+      "key": "keycloakUser",
+      "value": "customer1"
+    },
+    {
+      "key": "keycloakPassword",
+      "value": "customer1"
+    },
+    {
+      "key": "useKeycloak",
       "value": "true"
     },
     {
-      "key": "localJwtSecret",
-      "value": "local-dev-secret-change-me-0123456789abcdef"
+      "key": "tokenUser",
+      "value": ""
     },
     {
-      "key": "accessToken",
+      "key": "tokenExpiresAt",
       "value": ""
     }
   ],
@@ -84,9 +117,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
-                  "// A new customer id for each run, so runs don't see each other's carts.",
-                  "pm.collectionVariables.set('customerId', 'cust-' + pm.variables.replaceIn('{{$guid}}'));"
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
                 ]
               }
             }
@@ -305,8 +336,28 @@
       ]
     },
     {
-      "name": "customer (token)",
+      "name": "customer (Keycloak token for customer1)",
       "item": [
+        {
+          "name": "Clear customer1's cart from earlier runs",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{cartBaseUrl}}/cart"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// customer1 is the same Keycloak user every run, so start from an empty cart.",
+                  "pm.test('status is 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
         {
           "name": "Customer's cart starts empty",
           "request": {

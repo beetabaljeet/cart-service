@@ -15,13 +15,17 @@ current prices, and hands the customer's cart to order service at checkout.
 App ─▶ CDN + WAF ─▶ API gateway ─▶ cart-service (3 pods on EKS)
         /cart routes are public;    │
         a token, when sent, is      ├─ Redis (ElastiCache): cart:guest:{guestId}, cart:user:{userId},
-        checked with JWKS           │                       cart:product:{id} (copy of catalog's prices and stock)
+        checked against Keycloak    │                       cart:product:{id} (copy of catalog's prices and stock)
                                     ├─ catalog-service GET /products/{id}, only when the copy has no entry
                                     └─ Kafka: item.updated ◀ catalog (keeps the copy fresh)
                                               order.confirmed ◀ order (takes bought items out)
 order-service ── GET /cart with the customer's token at checkout ──▶ cart-service
 ```
 
+- **Keycloak tokens.** When a request brings a token, the service checks it as an OAuth2 resource server for
+  Keycloak realm `shop` (`KEYCLOAK_ISSUER_URI`, default `http://localhost:8180/realms/shop`): RS256 signature with
+  the realm's public keys, expiry, and an `iss` equal to that address. The api-gateway and the other services check
+  the same realm, so one Keycloak token works through the whole flow.
 - **Guests and customers.** Cart routes are public, so people can fill a cart before they log in. With a valid
   access token the cart is the customer's (`cart:user:{sub}`, the same id customer and order services use).
   Without one, the `guestId` cookie picks the guest cart (`cart:guest:{guestId}`). A guest's first change makes
@@ -83,10 +87,20 @@ If order-service's or catalog-service's containers already run Kafka on 9092, st
 Run catalog-service locally too (port 8082): its local profile loads the five cereals and cart service reads them
 from it. Ports across the services: cart 8080, customer 8081, catalog 8082, order 8084.
 
-The `local` profile accepts HS256 test tokens signed with `app.security.local-hmac-secret`, the same secret the
-other services use locally, so one token works everywhere, and it makes the cookie non-Secure for plain http.
-`postman/collection-api.json` makes those tokens itself (`customerId` is the `sub`) and keeps the guest cookie
-between requests. Never use the `local` profile in EKS.
+Tokens come from Keycloak, realm `shop` on http://localhost:8180, the same one the api-gateway uses (start it as
+the api-gateway README says; its `keycloak/shop-realm.json` has the users `customer1` and `admin1`). The service
+reads Keycloak's keys on the first request that brings a token, so it starts even when Keycloak isn't up yet; until
+it is, calls with a token get 401 and guest calls still work. The `local` profile no longer accepts the old shared
+HS256 test token; it only makes the cookie non-Secure for plain http and turns on debug logs. Never use it in EKS.
+
+`postman/collection-api.json` keeps the guest cookie between requests and, for the customer folder, gets
+`customer1`'s token from Keycloak itself (password grant, local testing only). Set `cartBaseUrl` to
+http://localhost:8090 to go through the api-gateway instead.
+
+If this service runs inside Docker or Kubernetes and reaches Keycloak by another name than the one in the tokens'
+`iss`, keep `KEYCLOAK_ISSUER_URI` as the public address and also set
+`SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWKSETURI` to the realm's certs URL by the inside name, for example
+`http://keycloak:8080/realms/shop/protocol/openid-connect/certs`.
 
 ## Tests
 
@@ -94,6 +108,11 @@ between requests. Never use the `local` profile in EKS.
 mvn test      # unit and web tests, no Docker needed
 mvn verify    # also CartFlowIT: real Redis and Kafka through Testcontainers (needs Docker)
 ```
+
+`mvn test` needs no Keycloak either. `TestTokens` signs RS256 tokens shaped like Keycloak's (`iss`, `sub`,
+`realm_access.roles`, `scope`) with a key made for the test run, and `TestJwtDecoderConfig` trusts only that key and
+the realm's issuer. `KeycloakTokenTest` sends them through the real security chain: a guest with only the cookie, a
+customer token picking `cart:user:{sub}` and merging, and 401 for expired, forged, other-realm and old HS256 tokens.
 
 CartFlowIT covers pricing from `item.updated` and following a price change, an older event being ignored, the
 guest cookie and expiry, merging after login, `order.confirmed` taking bought items out once even when delivered
@@ -114,7 +133,7 @@ Redis is ElastiCache outside the cluster. Build the image with
 | `SERVER_PORT` | 8080 |
 | `REDIS_HOST`, `REDIS_PORT` | localhost, 6379 |
 | `KAFKA_BOOTSTRAP_SERVERS` | localhost:9092 |
-| `AUTH_JWKS_URI` | http://auth-service/.well-known/jwks.json |
+| `KEYCLOAK_ISSUER_URI` | http://localhost:8180/realms/shop |
 | `CATALOG_SERVICE_URL` | http://catalog-service |
 | `GUEST_CART_TTL`, `USER_CART_TTL` | 7d, 30d |
 | `MAX_QUANTITY_PER_ITEM`, `MAX_CART_ITEMS` | 99, 50 |
